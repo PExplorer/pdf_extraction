@@ -1,0 +1,234 @@
+"""
+PDF Content Extractor for Born-Digital Documents
+
+Extracts text and renders LLM-optimized images from each page.
+Designed for born-digital PDFs where text is embedded.
+"""
+
+import fitz  # PyMuPDF
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from dataclasses import dataclass
+from typing import List, Optional
+import os
+
+
+@dataclass
+class PageContent:
+    """Content extracted from a single PDF page."""
+    page_number: int
+    text: str
+    image_bytes: bytes
+    image_width: int
+    image_height: int
+
+
+def process_single_page(
+    page_num: int,
+    pdf_bytes: bytes,
+    max_image_edge: int = 1568,
+    min_image_edge: int = 200
+) -> dict:
+    """
+    Process a single page from a PDF.
+    
+    Args:
+        page_num: Zero-indexed page number
+        pdf_bytes: PDF file as bytes
+        max_image_edge: Maximum pixel size for longest edge (LLM constraint)
+        min_image_edge: Minimum pixel size to avoid quality degradation
+    
+    Returns:
+        Dictionary with page content
+    """
+    try:
+        # Open PDF in this process
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        page = doc[page_num]
+        
+        # --- Extract Text ---
+        text = page.get_text()
+        
+        # --- Render Image at LLM-Optimal Resolution ---
+        # Calculate dimensions
+        page_width_pts = page.rect.width
+        page_height_pts = page.rect.height
+        
+        # Convert points to inches (72 points per inch)
+        page_width_inches = page_width_pts / 72
+        page_height_inches = page_height_pts / 72
+        
+        # Determine longest edge in inches
+        long_edge_inches = max(page_width_inches, page_height_inches)
+        short_edge_inches = min(page_width_inches, page_height_inches)
+        
+        # Calculate target DPI to fit within max_image_edge
+        target_dpi = max_image_edge / long_edge_inches
+        
+        # Ensure minimum quality on short edge
+        min_dpi_for_short_edge = min_image_edge / short_edge_inches
+        target_dpi = max(target_dpi, min_dpi_for_short_edge)
+        
+        # Render
+        scale = target_dpi / 72
+        matrix = fitz.Matrix(scale, scale)
+        pixmap = page.get_pixmap(matrix=matrix)
+        
+        image_bytes = pixmap.tobytes("png")
+        image_width = pixmap.width
+        image_height = pixmap.height
+        
+        doc.close()
+        
+        return {
+            "success": True,
+            "page_number": page_num + 1,  # 1-indexed for display
+            "text": text,
+            "image_bytes": image_bytes,
+            "image_width": image_width,
+            "image_height": image_height,
+            "error": None
+        }
+        
+    except Exception as e:
+        return {
+            "success": False,
+            "page_number": page_num + 1,
+            "text": "",
+            "image_bytes": b"",
+            "image_width": 0,
+            "image_height": 0,
+            "error": str(e)
+        }
+
+
+def extract_pdf_pages(
+    pdf_bytes: bytes,
+    max_image_edge: int = 1568,
+    max_workers: Optional[int] = None,
+    parallel: bool = True
+) -> List[PageContent]:
+    """
+    Extract content from all pages of a PDF.
+    
+    Args:
+        pdf_bytes: PDF file as bytes
+        max_image_edge: Maximum pixel size for image long edge
+        max_workers: Number of parallel workers (default: CPU count)
+        parallel: Whether to use parallel processing
+    
+    Returns:
+        List of PageContent objects, one per page
+    """
+    # Get page count
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    num_pages = len(doc)
+    doc.close()
+    
+    print(f"PDF has {num_pages} page(s)")
+    
+    # Determine worker count
+    if max_workers is None:
+        max_workers = min(num_pages, os.cpu_count() or 4)
+    
+    # Create partial function with fixed arguments
+    process_func = partial(
+        process_single_page,
+        pdf_bytes=pdf_bytes,
+        max_image_edge=max_image_edge
+    )
+    
+    # Process pages
+    if parallel and num_pages > 1:
+        print(f"Processing {num_pages} pages with {max_workers} workers...")
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            results = list(executor.map(process_func, range(num_pages)))
+    else:
+        print(f"Processing {num_pages} page(s) sequentially...")
+        results = [process_func(i) for i in range(num_pages)]
+    
+    # Convert to PageContent objects
+    pages = []
+    for result in results:
+        if result["success"]:
+            pages.append(PageContent(
+                page_number=result["page_number"],
+                text=result["text"],
+                image_bytes=result["image_bytes"],
+                image_width=result["image_width"],
+                image_height=result["image_height"]
+            ))
+        else:
+            print(f"Warning: Failed to process page {result['page_number']}: {result['error']}")
+    
+    return pages
+
+
+def extract_from_file(
+    pdf_path: str,
+    max_image_edge: int = 1568,
+    max_workers: Optional[int] = None
+) -> List[PageContent]:
+    """
+    Convenience function to extract from a file path.
+    
+    Args:
+        pdf_path: Path to PDF file
+        max_image_edge: Maximum pixel size for image long edge
+        max_workers: Number of parallel workers
+    
+    Returns:
+        List of PageContent objects
+    """
+    with open(pdf_path, "rb") as f:
+        pdf_bytes = f.read()
+    
+    return extract_pdf_pages(pdf_bytes, max_image_edge, max_workers)
+
+
+def print_extraction_summary(pages: List[PageContent]) -> None:
+    """Print a summary of extracted content."""
+    print("\n" + "=" * 60)
+    print("EXTRACTION SUMMARY")
+    print("=" * 60)
+    
+    for page in pages:
+        text_preview = page.text[:100].replace("\n", " ").strip()
+        if len(page.text) > 100:
+            text_preview += "..."
+        
+        print(f"\nPage {page.page_number}:")
+        print(f"  Image: {page.image_width} x {page.image_height} pixels")
+        print(f"  Text length: {len(page.text)} characters")
+        print(f"  Preview: {text_preview}")
+    
+    print("\n" + "=" * 60)
+
+
+# --- Main execution ---
+if __name__ == "__main__":
+    # Example usage with the uploaded PDF
+    PDF_PATH = "/mnt/user-data/uploads/W_S_Financial_Group_Distributors.pdf"
+    
+    # Extract all pages
+    pages = extract_from_file(PDF_PATH)
+    
+    # Print summary
+    print_extraction_summary(pages)
+    
+    # Optionally save images for inspection
+    OUTPUT_DIR = "/home/claude/extracted_pages"
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    
+    for page in pages:
+        # Save image
+        image_path = os.path.join(OUTPUT_DIR, f"page_{page.page_number}.png")
+        with open(image_path, "wb") as f:
+            f.write(page.image_bytes)
+        
+        # Save text
+        text_path = os.path.join(OUTPUT_DIR, f"page_{page.page_number}.txt")
+        with open(text_path, "w", encoding="utf-8") as f:
+            f.write(page.text)
+    
+    print(f"\nExtracted content saved to: {OUTPUT_DIR}")
